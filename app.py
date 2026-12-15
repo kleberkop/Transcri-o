@@ -123,7 +123,58 @@ def youtube(req:LinkRequest):
         fetched=track.fetch()
         return result([{'start':s.start,'end':s.start+s.duration,'text':s.text} for s in fetched],'Legendas do YouTube (experimental)',fetched.language_code,vid)
     except HTTPException: raise
-    except Exception: raise HTTPException(503,'Legendas indisponíveis ou acesso bloqueado pelo YouTube. Importe uma legenda autorizada.')
+    except Exception as e:
+        kind=type(e).__name__
+        import logging
+        logging.getLogger('uvicorn.error').warning('YouTube captions failure: %s',kind)
+        if kind in ('IpBlocked','RequestBlocked','PoTokenRequired'):
+            raise HTTPException(503,'O YouTube bloqueou a consulta deste servidor. Abra o vídeo no YouTube, escolha Mostrar transcrição e importe o texto autorizado.')
+        if kind in ('TranscriptsDisabled','NoTranscriptFound'):
+            raise HTTPException(404,'Não foi possível encontrar legendas para este vídeo. Verifique se a opção Mostrar transcrição aparece no YouTube.')
+        if kind in ('VideoUnavailable','VideoUnplayable','AgeRestricted'):
+            raise HTTPException(422,'Vídeo indisponível ou com restrição de acesso para este servidor.')
+        if kind in ('NotTranslatable','TranslationLanguageNotAvailable'):
+            raise HTTPException(422,'Tradução indisponível. Tente detectar o idioma automaticamente.')
+        raise HTTPException(502,'Falha na consulta ao YouTube ('+kind+'). Tente importar a transcrição autorizada.')
+
+class TextRequest(BaseModel):
+    text:str
+    authorized:bool=False
+
+@app.post('/api/text')
+def import_text(req:TextRequest):
+    if not req.authorized: raise HTTPException(400,'Confirme a autorização de uso.')
+    if len(req.text)>300000: raise HTTPException(413,'Texto acima do limite de 300 mil caracteres.')
+    if not req.text.strip(): raise HTTPException(400,'Cole o texto da transcrição.')
+    rows=[]; current=None; buf=[]
+    for line in req.text.splitlines():
+        line=line.strip()
+        if not line: continue
+        m=re.match(r'^\[?((?:\d{1,3}:)?\d{1,3}:\d{2})\]?\s*(.*)
+
+@app.post('/api/subtitles')
+def subtitles(file:UploadFile=File(...)):
+    raw=file.file.read(10*1024*1024+1)
+    if len(raw)>10*1024*1024: raise HTTPException(413,'Legenda acima de 10 MB.')
+    try: txt=raw.decode('utf-8-sig')
+    except UnicodeDecodeError: raise HTTPException(400,'Salve a legenda em UTF-8.')
+    return result(parse_subtitles(txt),'Legenda importada')
+
+@app.get('/api/demo')
+def demo():
+    return result([{'start':0,'end':4,'text':'Bem-vindo ao KOP Transcreve. Este é um exemplo de legenda.'},{'start':4,'end':10,'text':'Você pode importar arquivos SRT ou VTT e organizar o texto.'},{'start':10,'end':17,'text':'Pesquise, copie e exporte sua transcrição com marcações de tempo.'}],'Exemplo demonstrativo','pt')
+,line)
+        if m:
+            if current is not None and buf: rows.append({'start':current,'end':current,'text':' '.join(buf)})
+            current=seconds(m[1]);buf=[m[2]] if m[2] else []
+        else: buf.append(line)
+    if current is None:
+        return result([{'start':0,'end':0,'text':req.text.strip()}],'Texto importado sem marcações')
+    if buf: rows.append({'start':current,'end':current,'text':' '.join(buf)})
+    for i,row in enumerate(rows[:-1]):
+        row['end']=max(row['start'],rows[i+1]['start'])
+    return result(rows,'Texto importado (horários originais; último fim desconhecido)')
+
 
 @app.post('/api/subtitles')
 def subtitles(file:UploadFile=File(...)):
