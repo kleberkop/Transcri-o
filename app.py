@@ -1,0 +1,138 @@
+import os, re, html, math, base64, secrets, binascii
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+from collections import Counter
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
+from fastapi.responses import FileResponse, PlainTextResponse
+from pydantic import BaseModel
+
+app=FastAPI(title='KOP Transcreve')
+ROOT=Path(__file__).parent
+
+@app.middleware('http')
+async def protect_test(request: Request, call_next):
+    password=os.getenv('TEST_PASSWORD')
+    if password and request.url.path != '/health':
+        valid=False
+        try:
+            scheme,encoded=request.headers.get('Authorization','').split(' ',1)
+            valid=scheme.lower()=='basic' and secrets.compare_digest(base64.b64decode(encoded,validate=True),('teste:'+password).encode())
+        except (ValueError,binascii.Error):
+            pass
+        if not valid:
+            return PlainTextResponse('Acesso de teste protegido.',401,headers={'WWW-Authenticate':'Basic realm="KOP Transcreve"','Cache-Control':'no-store'})
+    response=await call_next(request)
+    response.headers['Cache-Control']='no-store'
+    return response
+
+@app.get('/health')
+def health(): return {'status':'ok'}
+
+@app.get('/')
+def index(): return FileResponse(ROOT/'index.html')
+
+@app.get('/api/status')
+def status(): return {'link_enabled':bool(os.getenv('YOUTUBE_ACCESS_TOKEN') or os.getenv('ALLOW_UNOFFICIAL_CAPTIONS')=='1'),'media_enabled':False}
+
+def video_id(value):
+    value=value.strip()
+    if re.fullmatch(r'[A-Za-z0-9_-]{11}',value): return value
+    u=urlparse(value); host=(u.hostname or '').lower()
+    if u.scheme not in ('http','https') or u.username or u.password: raise ValueError('Link inválido.')
+    parts=u.path.strip('/').split('/')
+    if host=='youtu.be': candidate=parts[0]
+    elif host in ('youtube.com','www.youtube.com','m.youtube.com','music.youtube.com'):
+        candidate=parse_qs(u.query).get('v',[''])[0] if u.path=='/watch' else (parts[1] if len(parts)>1 and parts[0] in ('shorts','live','embed') else '')
+    else: candidate=''
+    if not re.fullmatch(r'[A-Za-z0-9_-]{11}',candidate): raise ValueError('Informe um link válido do YouTube.')
+    return candidate
+
+def seconds(s):
+    return sum(float(x)*60**i for i,x in enumerate(reversed(s.replace(',','.').split(':'))))
+
+def parse_subtitles(raw):
+    raw=raw.replace('\ufeff','').replace('\r','')
+    pattern=r'(?m)^\s*((?:\d+:)?\d{2}:\d{2}[,.]\d{3})\s*-->\s*((?:\d+:)?\d{2}:\d{2}[,.]\d{3})[^\n]*\n'
+    rows=[]
+    for m in re.finditer(pattern,raw):
+        t=raw[m.end():].split('\n\n',1)[0].strip()
+        t=' '.join(html.unescape(re.sub(r'<[^>]*>','',t)).split())
+        if t: rows.append({'start':seconds(m[1]),'end':seconds(m[2]),'text':t})
+    return rows
+
+def result(rows,source,language='auto',vid=None):
+    rows=[r for r in rows if r['text'].strip() and math.isfinite(r['start']) and math.isfinite(r['end']) and 0<=r['start']<=r['end']]
+    if not rows: raise HTTPException(422,'Nenhuma legenda encontrada.')
+    rows.sort(key=lambda r:r['start'])
+    stop=set('para pelo pela com que uma uns umas dos das não por como mais mas isso esse esta este você seu sua seus suas são foi tem ter the and for you with that this from are have was not your but they all can will'.split())
+    words=lambda t:[w for w in re.findall(r'[^\W\d_]+',t.lower()) if len(w)>2 and w not in stop]
+    groups=[]; buf=[]; start=0
+    for row in rows:
+        if not buf: start=row['start']
+        buf.append(row['text'])
+        if len(' '.join(buf))>=240 or row['end']-start>=40:
+            groups.append({'start':start,'text':' '.join(buf)});buf=[]
+    if buf: groups.append({'start':start,'text':' '.join(buf)})
+    counts=Counter(w for g in groups for w in words(g['text']))
+    def score(g):
+        ww=words(g['text']);return sum(math.log1p(counts[w]) for w in ww)/max(len(ww),1)**0.7
+    summary=sorted(sorted(groups,key=score,reverse=True)[:5],key=lambda g:g['start'])
+    return {'segments':rows,'source':source,'language':language,'video_id':vid,'duration':max(r['end'] for r in rows),'summary':summary}
+
+class LinkRequest(BaseModel):
+    url:str
+    language:str='auto'
+    authorized:bool=False
+
+@app.post('/api/youtube')
+def youtube(req:LinkRequest):
+    if not req.authorized: raise HTTPException(400,'Confirme que possui autorização para utilizar o conteúdo.')
+    if req.language not in {'auto','pt','en','es','fr','de','it','ja','ko','zh','ru','ar'}: raise HTTPException(400,'Idioma inválido.')
+    try: vid=video_id(req.url)
+    except ValueError as e: raise HTTPException(400,str(e))
+    token=os.getenv('YOUTUBE_ACCESS_TOKEN')
+    if token:
+        import requests
+        base='https://www.googleapis.com/youtube/v3/captions'
+        headers={'Authorization':'Bearer '+token}
+        try:
+            r=requests.get(base,params={'part':'snippet','videoId':vid},headers=headers,timeout=25);r.raise_for_status()
+            tracks=r.json().get('items',[])
+            if not tracks: raise HTTPException(404,'Nenhuma legenda disponível.')
+            track=next((t for t in tracks if t['snippet']['language'].split('-')[0]==req.language),tracks[0])
+            params={'tfmt':'srt'};lang=track['snippet']['language']
+            if req.language!='auto' and lang.split('-')[0]!=req.language: params['tlang']=req.language;lang=req.language
+            r=requests.get(base+'/'+track['id'],params=params,headers=headers,timeout=30);r.raise_for_status()
+            return result(parse_subtitles(r.text),'Legendas oficiais do YouTube',lang,vid)
+        except requests.RequestException: raise HTTPException(502,'API oficial indisponível ou sem permissão. Confira o token OAuth e os direitos de edição.')
+    if os.getenv('ALLOW_UNOFFICIAL_CAPTIONS')!='1':
+        raise HTTPException(503,'A integração por link ainda não está habilitada. Importe legendas SRT/VTT para testar.')
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+        import requests
+        class TimeoutSession(requests.Session):
+            def request(self,*args,**kwargs):
+                kwargs.setdefault('timeout',20);return super().request(*args,**kwargs)
+        tracks=list(YouTubeTranscriptApi(http_client=TimeoutSession()).list(vid))
+        if not tracks: raise HTTPException(404,'Sem legendas disponíveis.')
+        preferred=[t for t in tracks if req.language!='auto' and t.language_code.split('-')[0]==req.language]
+        track=sorted(preferred or tracks,key=lambda t:t.is_generated)[0]
+        if req.language!='auto' and track.language_code.split('-')[0]!=req.language:
+            if not track.is_translatable: raise HTTPException(422,'Tradução indisponível.')
+            track=track.translate(req.language)
+        fetched=track.fetch()
+        return result([{'start':s.start,'end':s.start+s.duration,'text':s.text} for s in fetched],'Legendas do YouTube (experimental)',fetched.language_code,vid)
+    except HTTPException: raise
+    except Exception: raise HTTPException(503,'Legendas indisponíveis ou acesso bloqueado pelo YouTube. Importe uma legenda autorizada.')
+
+@app.post('/api/subtitles')
+def subtitles(file:UploadFile=File(...)):
+    raw=file.file.read(10*1024*1024+1)
+    if len(raw)>10*1024*1024: raise HTTPException(413,'Legenda acima de 10 MB.')
+    try: txt=raw.decode('utf-8-sig')
+    except UnicodeDecodeError: raise HTTPException(400,'Salve a legenda em UTF-8.')
+    return result(parse_subtitles(txt),'Legenda importada')
+
+@app.get('/api/demo')
+def demo():
+    return result([{'start':0,'end':4,'text':'Bem-vindo ao KOP Transcreve. Este é um exemplo de legenda.'},{'start':4,'end':10,'text':'Você pode importar arquivos SRT ou VTT e organizar o texto.'},{'start':10,'end':17,'text':'Pesquise, copie e exporte sua transcrição com marcações de tempo.'}],'Exemplo demonstrativo','pt')
