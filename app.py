@@ -2,7 +2,7 @@ import os, re, html, math, base64, secrets, binascii
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from collections import Counter
-from fastapi import FastAPI, HTTPException, UploadFile, File, Request
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request, Form
 from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel
 
@@ -32,7 +32,7 @@ def health(): return {'status':'ok'}
 def index(): return FileResponse(ROOT/'index.html')
 
 @app.get('/api/status')
-def status(): return {'link_enabled':bool(os.getenv('YOUTUBE_ACCESS_TOKEN') or os.getenv('ALLOW_UNOFFICIAL_CAPTIONS')=='1'),'media_enabled':False}
+def status(): return {'link_enabled':bool(os.getenv('YOUTUBE_ACCESS_TOKEN') or os.getenv('ALLOW_UNOFFICIAL_CAPTIONS')=='1'),'media_enabled':True}
 
 def video_id(value):
     value=value.strip()
@@ -187,3 +187,73 @@ def subtitles(file:UploadFile=File(...)):
 @app.get('/api/demo')
 def demo():
     return result([{'start':0,'end':4,'text':'Bem-vindo ao KOP Transcreve. Este é um exemplo de legenda.'},{'start':4,'end':10,'text':'Você pode importar arquivos SRT ou VTT e organizar o texto.'},{'start':10,'end':17,'text':'Pesquise, copie e exporte sua transcrição com marcações de tempo.'}],'Exemplo demonstrativo','pt')
+
+
+# One short media transcription at a time, with temporary files only.
+import tempfile, threading, subprocess, sys, time, json, shutil
+media_lock=threading.Lock()
+media_jobs={}
+MEDIA_MAX=25*1024*1024
+
+def run_media(jobid, folder, lang):
+    try:
+        output=Path(folder)/'output.json'
+        p=subprocess.run([sys.executable,str(ROOT/'media_worker.py'),str(Path(folder)/'input.media'),lang,str(output)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=600)
+        if p.returncode or not output.exists():
+            raise ValueError('O motor foi interrompido. O servidor gratuito pode ter atingido o limite de memória.')
+        obj=json.loads(output.read_text(encoding='utf-8'))
+        if obj.get('error'): raise ValueError(obj['error'])
+        value=result(obj['rows'],'Whisper · arquivo enviado',lang)
+        with media_lock: media_jobs[jobid]={'state':'done','result':value,'finished':time.monotonic()}
+    except subprocess.TimeoutExpired:
+        with media_lock: media_jobs[jobid]={'state':'error','detail':'Limite de processamento atingido. Envie um trecho menor.','finished':time.monotonic()}
+    except HTTPException as e:
+        with media_lock: media_jobs[jobid]={'state':'error','detail':'Nenhuma fala reconhecida no arquivo.','finished':time.monotonic()}
+    except ValueError as e:
+        with media_lock: media_jobs[jobid]={'state':'error','detail':str(e),'finished':time.monotonic()}
+    except Exception:
+        with media_lock: media_jobs[jobid]={'state':'error','detail':'Não foi possível processar este arquivo.','finished':time.monotonic()}
+    finally:
+        shutil.rmtree(folder,ignore_errors=True)
+
+@app.post('/api/media',status_code=202)
+def media(file:UploadFile=File(...),language:str=Form('pt'),authorized:bool=Form(False)):
+    if not authorized: raise HTTPException(400,'Confirme a autorização de uso.')
+    if language not in {'auto','pt','en','es','fr','de','it'}: raise HTTPException(400,'Idioma inválido.')
+    ext=Path(file.filename or '').suffix.lower()
+    if ext not in {'.mp3','.wav','.m4a','.aac','.ogg','.opus','.flac','.mp4','.mov','.mkv','.webm','.avi','.mpeg','.mpg','.3gp','.m4v'}: raise HTTPException(400,'Formato não suportado.')
+    if file.size is not None and file.size>MEDIA_MAX: raise HTTPException(413,'Arquivo acima de 25 MB.')
+    with media_lock:
+        now=time.monotonic()
+        for k in list(media_jobs):
+            if now-media_jobs[k].get('finished',now)>1800: media_jobs.pop(k,None)
+        if any(j['state']=='running' for j in media_jobs.values()): raise HTTPException(429,'Já existe uma transcrição em andamento. Tente novamente.')
+        if len(media_jobs)>=8:
+            for k in list(media_jobs)[:-7]: media_jobs.pop(k,None)
+        jobid=secrets.token_urlsafe(24)
+        media_jobs[jobid]={'state':'running'}
+    folder=None
+    try:
+        folder=tempfile.mkdtemp(prefix='kop-media-')
+        total=0
+        with open(Path(folder)/'input.media','wb') as out:
+            while True:
+                chunk=file.file.read(1024*1024)
+                if not chunk: break
+                total+=len(chunk)
+                if total>MEDIA_MAX: raise HTTPException(413,'Arquivo acima de 25 MB.')
+                out.write(chunk)
+        if not total: raise HTTPException(400,'Arquivo vazio.')
+        threading.Thread(target=run_media,args=(jobid,folder,language),daemon=True).start()
+        return {'job_id':jobid,'state':'running'}
+    except Exception:
+        if folder: shutil.rmtree(folder,ignore_errors=True)
+        with media_lock: media_jobs.pop(jobid,None)
+        raise
+
+@app.get('/api/media/{jobid}')
+def media_status(jobid:str):
+    with media_lock:
+        job=media_jobs.get(jobid)
+        if job is None: raise HTTPException(404,'Sessão expirada ou servidor reiniciado. Envie o arquivo novamente.')
+        return job
